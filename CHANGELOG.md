@@ -2,9 +2,16 @@
 
 格式约定：`Added / Changed / Fixed` 分组，按提交时间倒序。完整历史见 `git log`（Conventional Commits）。
 
-## Unreleased（实测：Debug 构建 0 警告 0 错误，CI 口径主套件 1586 全过 + 基准 11 单列全过（全量 1597），DSH 面板 133 断言 7 模式全绿；全面体检见 docs/audit-2026-11-01.md，上轮审计见 docs/audit-2026-10-24.md）
+## Unreleased（实测：Debug 构建 0 警告 0 错误，CI 口径主套件 1587 全过 + 基准 11 单列全过（全量 1598），DSH 面板 133 断言 7 模式全绿；全面体检见 docs/audit-2026-11-01.md，上轮审计见 docs/audit-2026-10-24.md）
 
 ### Added
+
+- **acccom 串口工具链三处会话取证优化 + 过期运行时修复（`feat(mcp)`，2026-12-19，取证自 12-16~12-19 三个硬件联调会话（灌装工装/TestProgram_Z/锁芯）的时间与工具使用：TestProgram_Z 50 次 read_data 中 27 次同传 tail+waitMs、135/300 条重复、62KB 输出；open_port parity=2 无回显；持续 1Hz 流上 wait_for_quiet 白等 4s；实际会话跑的仍是 10-27 旧 MCP 二进制）**
+  - **read_data `tail=N` + `waitMs` 组合真正长轮询**：旧实现 `tail>0` 时 `waitMs` 被静默忽略——27/50 次调用同传两者（1Hz 流上轮询 `{"tail":5,"waitMs":5000}`）全部 ≤48ms 秒回同一批重叠行（返回 300 条仅 165 条唯一，重复 45%）。现在先等新数据到达（或超时，仍返回当前最新 N 条），再取 tail 窗口；`latestId` 继续可作游标续读，schema 描述同步
+  - **open_port 成功响应回显完整线路格式**：`port`/`baudRate`/`dataBits`/`parity`/`stopBits` 均取自实际生效配置（fresh/already-open、默认/tag 会话同 schema）——19200 8-E-1 板卡打开后不再只能看到 dataBits、校验/停止位无从确认
+  - **wait_for_quiet 超时消息补采样提示**：持续流永远等不到静默（会话白等 4s）；`quiet=false` 消息现提示改用 `read_data(sinceId/tail, waitMs)` 采样或 `wait_for_response` 匹配帧
+  - **过期运行时修复**：`launch_acccom.ps1` 原只比较 csproj mtime（10-19），Nov 2 的源码改动（SerialTools.cs 等）没有任何一次被选中——真实会话里 `send` 无 `latestId`、`open_port` 失败只有裸 "Failed to open port COM8"（无分类提示）、stripAnsi/retries 等 R171 能力全缺席。现按 `src\ACCcom.McpServer` + `src\ACCcom.Core` 全部源文件（不含 bin/obj）与 exe/dll **较旧者**比较（apphost exe 只是壳），过旧回退 `dotnet run` 且提示只写 stderr（不污染 stdio）；同时已重建 Release + 发布两处挂载点（`bin\Release` 与 `%LOCALAPPDATA%\ACCcom\mcp-server`）
+  - 文档/技能同步：integration.md 工具表补 `set_baud` 并改 12 个、read_data/open_port 新行为；dsh-serial-panel AGENTS.md 与 acccom-serial skill 补游标长轮询 / `fields=text` / tail 重叠陷阱 / 持续流不用 wait_for_quiet 判断条目。schema 12 工具 **8727B**（tools/list 实测，≤8757 基线；新增描述后曾 8848B，回砍冗余措辞压回）。**测试 +1**（读路径 2 新用例替换 1 旧锁：tail+waitMs 到达即返回 + 超时回当前 tail；open_port 回显 parity/stopBits（默认+tag）；wait_for_quiet 提示断言），主套件 1586 → **1587**（全量 1598，基准 11 单列）
 
 - **acccom 串口工具链四处工作流优化（`feat(mcp,core)`，2026-11-02，取证自灌装工装联调会话的真实 acccom 流量——4 天 27 TX / 514 RX / 6 open：未知二进制协议同一帧手动重发 9 次、无线 DAP 的 ESP-IDF 彩色噪声占 RX 大头、主控口常年被 GUI 占用）**
   - **send 返回 `latestId` 发送锚点**：send 原是唯一不回游标的发送工具，「只读本帧之后的到达」没有锚点——agent 只能 clear_buffer 毁现场或人眼挑尾。现响应带 latestId，且游标取自发送**前**（端到端实测抓出：回环极速应答会在「写完→取 LastSeq」窗口内落到发送后游标之下，归因流会漏掉应答）——TX 回显行与本帧后全部到达必在锚点之上，`send → read_data(sinceId=latestId, waitMs)` 成为无竞态的一等归因流
@@ -14,6 +21,8 @@
   - schema 12 工具 **8738B**（tools/list 实测，含 key 口径），压回 8757 基线内（新增参数一度把描述顶到 9002，按「参数细节留在参数、工具摘要保持短」纪律回砍，工具级预算测试 1600/3200 字符保持生效）。**测试 +12**（Core +6：LastOpenError 记录与成功清除 ×4 实现、MultiPortService 失败捕获/成功清除；McpServer +6：latestId 锚点排除前噪、retries 第二发命中 attempts=2、3 发耗尽、越界 INVALID_CONFIG ×4 值、stripAnsi 开/关与 hex 保真、TCP 拨号失败诊断消息），主套件 1554 → **1566**（全量 1577，基准 11 单列）
 
 ### Fixed
+
+- **RX 派发时敏测试门加宽 + WaitForQuiet 喂数线程去线程池（`test(core)`，2026-12-19）**：全量并行下两处时敏测试各偶发失败一次（单跑全过）——`Dispatch_hands_off_without_running_the_subscriber_inline` 的 2s 门因饱和线程池调度延迟误报（订阅者阻塞 5s→15s、派发门 2s→8s；真正 inline 回归卡满 15s 仍会被 8s 门抓住，与同文件 Close 测试既有 15s 纪律一致）；`WaitForQuietAsync_returns_false_when_traffic_never_goes_quiet` 的 Task.Delay 喂数器被线程池饿过 150ms 静默窗→缓冲合法地静默（改专用线程 Thread.Sleep(15)，喂数节拍不再受池饱和影响）
 
 - **审查轮第二批:P2 收尾 + P3 全清（`fix(core,ui)`，2026-11-02，同轮续作）**
   - **Modbus RTU 主站重组与总线闸门（P2）**：接收路径从「每块独立 CRC」改为**逐会话 CRC 对齐重组**——跨串口分块的响应曾必然假报 CRC mismatch（RTU 无长度域，按最长优先扫描 CRC 有效帧，部分帧等待后续块）；异常响应（func|0x80）纳入 CRC 校验（旧路径对异常帧从不校验，且现有测试用错 CRC 也能过——正是该缺陷的活证据）；新增**半双工总线闸门**（SemaphoreSlim），并发轮询（扫描+手动读）曾在总线上交错、各自等死，现串行化且超时从获得总线起算；缓冲超 256 字节（RTU ADU 上限）立即以 CRC 搜索失败快速断掉，不再耗尽超时。测试语义更新：坏 CRC 帧现等待超时（与截断帧不可区分，标准主站行为），新增分块重组/异常帧坏 CRC 拒收/超容快断/并发串行 ×4
