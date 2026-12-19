@@ -760,21 +760,29 @@ public class DataBufferServiceTests
         var sut = new DataBufferService();
         using var cts = new CancellationTokenSource();
 
-        // Feed an entry every 30ms so a 150ms quiet window can never be reached.
-        var feeder = Task.Run(async () =>
+        // Feed an entry every 15ms so a 150ms quiet window can never be reached.
+        // Dedicated thread, not the threadpool: under full-suite load a
+        // Task.Delay feeder can be starved past the quiet window, making the
+        // buffer legitimately quiet and failing the test for scheduling
+        // reasons (observed once in a full-suite run; passes standalone).
+        var feeder = new Thread(() =>
         {
             int id = 0;
             while (!cts.IsCancellationRequested)
             {
                 sut.AddEntry(MakeEntry(++id, text: "tick"));
-                await Task.Delay(30, CancellationToken.None);
+                Thread.Sleep(15);
             }
-        });
+        })
+        {
+            IsBackground = true
+        };
+        feeder.Start();
 
         var quiet = await sut.WaitForQuietAsync(quietMs: 150, timeoutMs: 400);
 
         cts.Cancel();
-        await feeder;
+        feeder.Join();
 
         Assert.False(quiet);
     }

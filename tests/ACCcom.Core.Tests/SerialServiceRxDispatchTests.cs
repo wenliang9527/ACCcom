@@ -22,6 +22,10 @@ public class SerialServiceRxDispatchTests
         // moving the chain off the SerialPort.DataReceived thread. (Comparing
         // managed thread ids is NOT used here: under full-suite load the pool
         // reuses the awaiting test's thread for the drain continuation.)
+        // 15s subscriber block / 8s dispatch gate: a 2s gate false-fired under
+        // a saturated threadpool (observed in a full-suite run) — the dispatch
+        // was scheduled late, not inline. A real inline regression stays
+        // blocked for the full 15s, so the asymmetry still catches it.
         using var svc = new SerialService();
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -31,13 +35,13 @@ public class SerialServiceRxDispatchTests
         {
             Interlocked.Increment(ref observed);
             entered.TrySetResult();
-            release.Task.Wait(TimeSpan.FromSeconds(5));
+            release.Task.Wait(TimeSpan.FromSeconds(15));
         };
 
         var dispatch = Task.Run(() => { svc.DispatchForTest(NewEntry(1)); return true; });
-        Assert.True(await dispatch.WaitAsync(TimeSpan.FromSeconds(2)),
+        Assert.True(await dispatch.WaitAsync(TimeSpan.FromSeconds(8)),
             "dispatch blocked on a stuck subscriber — the chain still runs inline");
-        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(15));
 
         release.TrySetResult();
         Assert.Equal(1, observed);
