@@ -154,7 +154,9 @@ public class SerialTools
                         message = "Port already open",
                         port = _serial.CurrentPort,
                         baudRate = _serial.BaudRate,
-                        dataBits = _serial.ActiveConfig?.DataBits ?? dataBits
+                        dataBits = _serial.ActiveConfig?.DataBits ?? dataBits,
+                        parity = _serial.ActiveConfig?.Parity ?? parity,
+                        stopBits = _serial.ActiveConfig?.StopBits ?? stopBits
                     }
                 });
             if (await _serial.OpenAsync(config).ConfigureAwait(false))
@@ -163,8 +165,25 @@ public class SerialTools
                 _ctx.TrafficLog.Record(0, "open_port", "SYS", "", port, "");
                 // CurrentPort echoes the endpoint the service actually opened
                 // (identical to the argument for COM; the normalized
-                // tcp://host:port for bare host:port input).
-                return _ctx.RawJson(new { success = true, data = new { port = _serial.CurrentPort ?? port, baudRate, dataBits, tag = (string?)null } });
+                // tcp://host:port for bare host:port input). parity/stopBits
+                // are echoed alongside dataBits so an 8E1 device (19200 8-E-1
+                // is the common CH340/DAP board setup) can be confirmed from
+                // the response instead of guessed — a real session passed
+                // parity=2 and got no echo, leaving the line format unverified.
+                var applied = _serial.ActiveConfig;
+                return _ctx.RawJson(new
+                {
+                    success = true,
+                    data = new
+                    {
+                        port = _serial.CurrentPort ?? port,
+                        baudRate = applied?.BaudRate ?? baudRate,
+                        dataBits = applied?.DataBits ?? dataBits,
+                        parity = applied?.Parity ?? parity,
+                        stopBits = applied?.StopBits ?? stopBits,
+                        tag = (string?)null
+                    }
+                });
             }
             return _ctx.ToolError(ErrorCodes.OpenFailed, OpenFailureMessage(port, _serial.LastOpenError));
         }
@@ -181,7 +200,9 @@ public class SerialTools
                     tag,
                     port = existing.Service.CurrentPort,
                     baudRate = existing.Service.BaudRate,
-                    dataBits = existing.Service.ActiveConfig?.DataBits ?? dataBits
+                    dataBits = existing.Service.ActiveConfig?.DataBits ?? dataBits,
+                    parity = existing.Service.ActiveConfig?.Parity ?? parity,
+                    stopBits = existing.Service.ActiveConfig?.StopBits ?? stopBits
                 }
             });
         if (await _ctx.MultiPort.OpenPortAsync(tag, config).ConfigureAwait(false))
@@ -189,7 +210,20 @@ public class SerialTools
             NotifyGuiRequested();
             _ctx.TrafficLog.Record(0, "open_port", "SYS", "", port, tag);
             var opened = _ctx.MultiPort.GetPort(tag);
-            return _ctx.RawJson(new { success = true, data = new { port = opened?.Service.CurrentPort ?? port, baudRate, dataBits, tag } });
+            var applied = opened?.Service.ActiveConfig;
+            return _ctx.RawJson(new
+            {
+                success = true,
+                data = new
+                {
+                    port = opened?.Service.CurrentPort ?? port,
+                    baudRate = applied?.BaudRate ?? baudRate,
+                    dataBits = applied?.DataBits ?? dataBits,
+                    parity = applied?.Parity ?? parity,
+                    stopBits = applied?.StopBits ?? stopBits,
+                    tag
+                }
+            });
         }
         return _ctx.ToolError(ErrorCodes.OpenFailed, OpenFailureMessage(port, _ctx.MultiPort.LastOpenError, tag));
     }
@@ -357,17 +391,17 @@ public class SerialTools
         HighlightColor = e.HighlightColor
     };
 
-    [McpServerTool, Description("Read buffered serial data. tail=N returns newest N; cursor mode returns entries after sinceId. Typical flow: send → read_data(sinceId=latestId, waitMs). fields trims columns; maxLength caps size; stripAnsi cleans boot-log colors.")]
+    [McpServerTool, Description("Read buffered serial data. tail=N returns newest N (with waitMs waits for new data first); cursor mode returns entries after sinceId. Typical flow: send → read_data(sinceId=latestId, waitMs). fields trims columns; maxLength caps size; stripAnsi cleans ANSI.")]
     public Task<string> ReadData(
         [Description("Cursor from a previous latestId; returns entries newer than it (default 0)")] int sinceId = 0,
         [Description("Max entries to return (default 100)")] int limit = 100,
         [Description("RX or TX (null for all; other values fail INVALID_DIRECTION)")] string? direction = null,
         [Description("Multi-port session tag (omit for the default session)")] string? tag = null,
         [Description("Newest N entries; overrides sinceId/limit (0 = cursor mode)")] int tail = 0,
-        [Description("Truncate each entry's text/hex to N chars, truncated=true when cut (0 = default 2000, max 65536)")] int maxLength = 0,
-        [Description("Cursor long-poll: block up to N ms for newer data (default 0, max 60000)")] int waitMs = 0,
-        [Description("Comma-separated columns: id,timestamp,direction,portTag,text,hex,truncated (default all; 'text' omits hex)")] string? fields = null,
-        [Description("Strip ANSI escape sequences from the text column; hex stays raw (default false)")] bool stripAnsi = false)
+        [Description("Truncate text/hex to N chars, truncated=true when cut (0=default 2000, max 65536)")] int maxLength = 0,
+        [Description("Long-poll for newer data up to N ms (cursor or tail; default 0, max 60000)")] int waitMs = 0,
+        [Description("Columns: id,timestamp,direction,portTag,text,hex,truncated (default all; 'text' omits hex)")] string? fields = null,
+        [Description("Strip ANSI escapes from text; hex stays raw (default false)")] bool stripAnsi = false)
         => _ctx.Guard(() => ReadDataCore(sinceId, limit, direction, tag, tail, maxLength, waitMs, fields, stripAnsi));
 
     private async Task<string> ReadDataCore(
@@ -390,6 +424,18 @@ public class SerialTools
         int scannedMaxId;
         if (tail > 0)
         {
+            // tail+waitMs long-polls for at least one arrival after the
+            // pre-wait cursor, then returns the newest tail window. waitMs
+            // used to be silently ignored whenever tail > 0: in a real
+            // capture 27/50 read_data calls passed both (polling a 1 Hz
+            // stream with {"tail":5,"waitMs":5000}); every call returned
+            // instantly with the same overlapping rows (135/300 entries
+            // were duplicates) and the model burned round-trips polling.
+            if (waitMs > 0)
+            {
+                var baseline = buffer.LastSeq;
+                await buffer.WaitEntriesSinceAsync(baseline, dir, 1, Math.Clamp(waitMs, 0, 60_000)).ConfigureAwait(false);
+            }
             raw = buffer.GetTailEntries(tail, dir, out scannedMaxId);
         }
         else if (waitMs > 0)
@@ -510,7 +556,7 @@ public class SerialTools
         var latestId = buffer.LastSeq;
         if (isQuiet)
             return _ctx.RawJson(new { success = true, data = new { quiet = true, quietMs = quiet, latestId, tag = string.IsNullOrEmpty(tag) ? null : tag } });
-        return _ctx.RawJson(new { success = true, data = new { quiet = false, quietMs = quiet, message = $"Not quiet: {timeout}ms elapsed without {quietMs}ms of silence", latestId, tag = string.IsNullOrEmpty(tag) ? null : tag } });
+        return _ctx.RawJson(new { success = true, data = new { quiet = false, quietMs = quiet, message = $"Not quiet: {timeout}ms elapsed without {quietMs}ms of silence (port is still streaming — use read_data(sinceId/tail, waitMs) to sample or wait_for_response to match a frame)", latestId, tag = string.IsNullOrEmpty(tag) ? null : tag } });
     }
 
     [McpServerTool, Description("Send data and block until the response matches a pattern. retries=N re-sends after intervalMs. Returns match, attempts and latestId.")]

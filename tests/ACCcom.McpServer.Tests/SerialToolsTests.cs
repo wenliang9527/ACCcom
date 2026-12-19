@@ -410,7 +410,12 @@ public class SerialToolsTests
 
             Assert.True(ToolContextFactory.ExtractSuccess(result));
             using var doc = JsonDocument.Parse(result);
-            Assert.False(doc.RootElement.GetProperty("data").GetProperty("quiet").GetBoolean());
+            var data = doc.RootElement.GetProperty("data");
+            Assert.False(data.GetProperty("quiet").GetBoolean());
+            // A continuously streaming port can never go quiet; the timeout
+            // message must point at the sampling alternative instead of
+            // leaving the agent to retry wait_for_quiet.
+            Assert.Contains("read_data", data.GetProperty("message").GetString());
         }
         finally { sp.Dispose(); }
     }
@@ -554,22 +559,61 @@ public class SerialToolsTests
     }
 
     [Fact]
-    public async Task ReadData_waitMs_is_ignored_in_tail_mode()
+    public async Task ReadData_tail_with_waitMs_long_polls_for_newer_data_then_returns_newest_tail()
     {
-        // tail > 0 takes precedence over the cursor path entirely — waitMs
-        // must not park an empty tail read.
+        // Session capture: 27/50 read_data calls passed tail+waitMs while
+        // polling a 1 Hz stream and every call returned instantly with the
+        // same overlapping rows (135/300 entries were duplicates). tail+waitMs
+        // must park until a new arrival (or timeout), then hand back the
+        // newest tail window.
         var (ctx, sp) = ToolContextFactory.Create();
         try
         {
             var tools = new SerialTools(ctx);
+            ctx.Buffer.AddEntry(new LogEntry { Id = 1, Direction = "RX", Text = "old-1" });
+            ctx.Buffer.AddEntry(new LogEntry { Id = 2, Direction = "RX", Text = "old-2" });
 
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var result = await tools.ReadData(tail: 5, waitMs: 5000);
+            var wait = tools.ReadData(tail: 2, waitMs: 5000);
+            await Task.Delay(80);
+            ctx.Buffer.AddEntry(new LogEntry { Id = 3, Direction = "RX", Text = "new-3" });
+            var result = await wait;
             sw.Stop();
 
-            Assert.True(sw.ElapsedMilliseconds < 2000, $"tail read waited {sw.ElapsedMilliseconds}ms");
             using var doc = JsonDocument.Parse(result);
-            Assert.Equal(0, doc.RootElement.GetProperty("data").GetProperty("entries").GetArrayLength());
+            var entries = doc.RootElement.GetProperty("data").GetProperty("entries");
+            Assert.Equal(2, entries.GetArrayLength());
+            Assert.Equal("old-2", entries[0].GetProperty("text").GetString());
+            Assert.Equal("new-3", entries[1].GetProperty("text").GetString());
+            Assert.True(sw.ElapsedMilliseconds >= 60, $"returned before the new arrival ({sw.ElapsedMilliseconds}ms)");
+            Assert.True(sw.ElapsedMilliseconds < 4000, $"tail+waitMs waited for the full timeout after data arrived ({sw.ElapsedMilliseconds}ms)");
+        }
+        finally { sp.Dispose(); }
+    }
+
+    [Fact]
+    public async Task ReadData_tail_with_waitMs_times_out_and_returns_current_tail()
+    {
+        // Silent port: the wait is bounded by waitMs and the existing tail is
+        // still returned (not an empty timeout envelope) so the caller keeps
+        // the last known rows.
+        var (ctx, sp) = ToolContextFactory.Create();
+        try
+        {
+            var tools = new SerialTools(ctx);
+            ctx.Buffer.AddEntry(new LogEntry { Id = 1, Direction = "RX", Text = "only" });
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var result = await tools.ReadData(tail: 1, waitMs: 150);
+            sw.Stop();
+
+            using var doc = JsonDocument.Parse(result);
+            var data = doc.RootElement.GetProperty("data");
+            Assert.Equal(1, data.GetProperty("entries").GetArrayLength());
+            Assert.Equal("only", data.GetProperty("entries")[0].GetProperty("text").GetString());
+            Assert.True(data.GetProperty("latestId").GetInt32() > 0);
+            Assert.True(sw.ElapsedMilliseconds >= 100, $"tail+waitMs returned before the wait elapsed ({sw.ElapsedMilliseconds}ms)");
+            Assert.True(sw.ElapsedMilliseconds < 3000, $"tail+waitMs overran its timeout ({sw.ElapsedMilliseconds}ms)");
         }
         finally { sp.Dispose(); }
     }
@@ -1048,13 +1092,21 @@ public class SerialToolsTests
     public async Task OpenPort_AlreadyOpen_DefaultSession_ReportsFullShape()
     {
         // already-open must parse with the same schema as a fresh open
-        // (port/baudRate/dataBits), not a bare {message,port} — and it reports
-        // the config actually applied at open time, not this call's arguments.
+        // (port/baudRate/dataBits/parity/stopBits), not a bare {message,port} —
+        // and it reports the config actually applied at open time, not this
+        // call's arguments.
         var (ctx, sp) = ToolContextFactory.Create();
         try
         {
             var tools = new SerialTools(ctx);
-            Assert.True(ToolContextFactory.ExtractSuccess(await tools.OpenPort("COM10", 9600, 7)));
+            var fresh = await tools.OpenPort("COM10", 9600, 7, 2, 2); // 9600 7-E-2
+            Assert.True(ToolContextFactory.ExtractSuccess(fresh));
+            using (var freshDoc = JsonDocument.Parse(fresh))
+            {
+                var freshData = freshDoc.RootElement.GetProperty("data");
+                Assert.Equal(2, freshData.GetProperty("parity").GetInt32());
+                Assert.Equal(2, freshData.GetProperty("stopBits").GetInt32());
+            }
             var result = await tools.OpenPort("COM12", 115200); // different args, same session
             Assert.True(ToolContextFactory.ExtractSuccess(result));
             using var doc = JsonDocument.Parse(result);
@@ -1063,6 +1115,8 @@ public class SerialToolsTests
             Assert.Equal("COM10", data.GetProperty("port").GetString());
             Assert.Equal(9600, data.GetProperty("baudRate").GetInt32());
             Assert.Equal(7, data.GetProperty("dataBits").GetInt32());
+            Assert.Equal(2, data.GetProperty("parity").GetInt32());
+            Assert.Equal(2, data.GetProperty("stopBits").GetInt32());
         }
         finally { sp.Dispose(); }
     }

@@ -39,6 +39,12 @@ AGENTS.md(路由表、seq 生命周期、compact 语义)。面板空态里也有
 
 - **hex 输入宽松**:MCP 发送接受空格/Tab 分隔、大小写混写;`send_and_wait` 返回
   的 `byteLength` 是真实字节数(不是字符串长度)。
+- **流式采集用游标长轮询,别用 tail 反复轮询**:`send` 响应带 `latestId` 锚点,
+  之后用 `read_data(sinceId=latestId, waitMs=...)` 只取新增(无重读、无遗漏);
+  `tail=N` 反复读会重叠返回同一批行。`tail=N, waitMs=...` 同传时先等新数据到达
+  或超时,再取最新 N 条。纯文本流用 `fields=text` 省掉 hex 列。
+- **持续流不要用 wait_for_quiet**:每秒上报的设备永远不会静默,超时消息会提示改用
+  read_data 采样或 wait_for_response 匹配帧。
 - **seq 生命周期**:`seq` 只在 DSH 进程存活期内单调;DSH 重启后归零,跨重启不可用
   旧 since 续读,应重新取 `stats.lastSeq`。
 - **COM 独占**:一个 COM 口同时只能被一个程序打开。acccom 打开期间其他串口工具

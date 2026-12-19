@@ -36,6 +36,12 @@ mtime 很旧 → 写入端疑似挂了;size 在涨但 entries 不涨 → 格式�
   `attempts`(第几次命中)。设备丢首发、无应答重发,一个调用搞定,不必逐发往返。
 - **read_data 支持 `stripAnsi`(默认 false)**:true 时剥 text 列的 ANSI CSI
   转义(ESP 级设备启动日志的彩色码);hex 列恒为原始字节,不受影响。
+- **read_data 的 `tail=N` + `waitMs` 会先长轮询新数据再取最新 N 条**:此前 `tail>0`
+  时 `waitMs` 被静默忽略——真实会话 27/50 次 `read_data` 同传两者,每次都秒回同一批
+  重叠行(300 条返回里 135 条重复)。连续流采集优先 `read_data(sinceId=latestId,
+  waitMs=...)` 游标长轮询;纯文本流带 `fields=text` 砍掉 hex 列(响应约减半)。
+- **open_port 成功响应回显线路格式**:`port`/`baudRate`/`dataBits`/`parity`/`stopBits`
+  全部取自实际生效配置——19200 8E1 这类设备的 `parity=2` 不再只能靠猜。
 - **open_port 失败消息带分类提示**:`access denied` = 口被其他进程占用(GUI
   会话/上一会话/vendor 工具)→去那边关或换口;`FileNotFoundException` /
   `does not exist` = 设备不在或 USB 枚举失效(设备重启后常见)→`list_ports`
